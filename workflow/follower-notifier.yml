@@ -1,0 +1,97 @@
+name: follower notifier
+
+on:
+  schedule:
+    - cron: '0 11 * * *' # diario, 11:00 UTC (08:00 em Brasilia)
+  workflow_dispatch:
+
+# Somente o necessario: ler o repo e commitar o snapshot
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Buscar seguidores atuais
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          USER_LOGIN: ${{ github.repository_owner }}
+        run: |
+          gh api --paginate "/users/$USER_LOGIN/followers?per_page=100" --jq '.[].login' \
+            | LC_ALL=C sort -u > current.txt
+          # protecao contra falha da API: lista vazia nao pode sobrescrever o snapshot
+          test -s current.txt || { echo "Lista vazia, abortando"; exit 1; }
+          wc -l current.txt
+
+      - name: Comparar com o snapshot anterior
+        id: diff
+        run: |
+          if [ ! -f followers.txt ]; then
+            echo "Primeira execucao: so salva o snapshot, sem e-mail"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            comm -13 followers.txt current.txt > new.txt
+            comm -23 followers.txt current.txt > lost.txt
+            if [ -s new.txt ] || [ -s lost.txt ]; then
+              echo "changed=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "changed=false" >> "$GITHUB_OUTPUT"
+            fi
+          fi
+
+      # O e-mail vem antes do commit: se falhar, o snapshot nao e atualizado
+      # e a proxima execucao tenta de novo.
+      - name: Enviar e-mail
+        if: steps.diff.outputs.changed == 'true'
+        env:
+          MAIL_USERNAME: ${{ secrets.MAIL_USERNAME }}
+          MAIL_PASSWORD: ${{ secrets.MAIL_PASSWORD }}
+          TO_EMAIL: ${{ secrets.TO_EMAIL }}
+          SMTP_HOST: smtp.gmail.com
+        run: |
+          python3 - <<'PY'
+          import os, smtplib
+          from email.message import EmailMessage
+
+          def read(path):
+              with open(path) as f:
+                  return [l.strip() for l in f if l.strip()]
+
+          new, lost = read("new.txt"), read("lost.txt")
+          LIMIT = 100
+
+          def fmt(title, items):
+              if not items:
+                  return ""
+              lines = [f"{title} ({len(items)}):"]
+              lines += [f"- {u}: https://github.com/{u}" for u in items[:LIMIT]]
+              if len(items) > LIMIT:
+                  lines.append(f"... e mais {len(items) - LIMIT}")
+              return "\n".join(lines)
+
+          body = "\n\n".join(filter(None, [
+              fmt("Novos seguidores", new),
+              fmt("Deixaram de seguir", lost),
+          ]))
+
+          msg = EmailMessage()
+          msg["Subject"] = f"GitHub: +{len(new)} / -{len(lost)} seguidores"
+          msg["From"] = os.environ["MAIL_USERNAME"]
+          msg["To"] = os.environ["TO_EMAIL"]
+          msg.set_content(body)
+
+          with smtplib.SMTP_SSL(os.environ["SMTP_HOST"], 465) as s:
+              s.login(os.environ["MAIL_USERNAME"], os.environ["MAIL_PASSWORD"])
+              s.send_message(msg)
+          PY
+
+      - name: Salvar novo snapshot
+        run: |
+          cp current.txt followers.txt
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add followers.txt
+          git diff --cached --quiet || { git commit -m "chore: atualiza snapshot de seguidores" && git push; }
